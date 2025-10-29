@@ -1,36 +1,88 @@
+# .gitlab-ci.yml
 stages:
   - build
   - docker-build
   - docker-push
+
+# Set your image name here (replace with your Docker Hub repo)
 variables:
-  IMAGE: "https://hub.docker.com/repositories/snikithagovindu/internal"
+  IMAGE: "your-dockerhub-username/my-app"
+  # Use a unique tag per pipeline
+  IMAGE_TAG: "$CI_PIPELINE_ID"
+  MAVEN_OPTS: "-Dmaven.repo.local=$CI_PROJECT_DIR/.m2/repository"
+  # Necessary when using docker:dind in GitLab CI
+  DOCKER_HOST: "tcp://docker:2375"
+  DOCKER_TLS_CERTDIR: ""
+
+# Cache Maven repository between runs
+cache:
+  key: "$CI_COMMIT_REF_SLUG-m2"
+  paths:
+    - .m2/repository
+
+# 1) Build with Maven and produce artifacts
 build:
-  stage: build  
+  stage: build
+  image: maven:3.9.9-eclipse-temurin-17
   script:
+    - echo "=== Running mvn clean package ==="
     - mvn -B -DskipTests=false clean package
   artifacts:
     paths:
       - target/*.jar
     expire_in: 1 hour
+  only:
+    - branches
+    - tags
+
+# 2) Build Docker image (uses the artifact from previous stage)
 docker-build:
   stage: docker-build
+  image: docker:24.0.2
   services:
-    - docker:dind
-  before_script:
-    - docker info
+    - name: docker:dind
+      alias: docker
+  variables:
+    # ensure docker-in-docker works
+    DOCKER_HOST: "tcp://docker:2375"
+    DOCKER_TLS_CERTDIR: ""
   script:
-    - docker build -t int 
+    - echo "=== Docker build ==="
+    # show docker version & info (useful for debugging)
+    - docker version
+    - docker info
+    # If you need the jar inside the image, ensure your Dockerfile copies it.
+    - docker build -t "${IMAGE}:${IMAGE_TAG}" .
+    - docker tag "${IMAGE}:${IMAGE_TAG}" "${IMAGE}:latest" || true
   artifacts:
+    # keep image metadata or small files if needed (optional)
     expire_in: 1 hour
+  only:
+    - branches
+    - tags
+  needs:
+    - build
+
+# 3) Push Docker image to Docker Hub (only on main branch)
 docker-push:
   stage: docker-push
   image: docker:24.0.2
   services:
-    - docker:dind
+    - name: docker:dind
+      alias: docker
+  variables:
+    DOCKER_HOST: "tcp://docker:2375"
+    DOCKER_TLS_CERTDIR: ""
   before_script:
-    - docker login 
+    - echo "=== Docker login ==="
+    # Ensure DOCKERHUB_USER and DOCKERHUB_PASS are set as CI variables in the project
+    - echo "$DOCKERHUB_PASS" | docker login -u "$DOCKERHUB_USER" --password-stdin
   script:
-    - docker push int
+    - echo "=== Pushing ${IMAGE}:${IMAGE_TAG} and ${IMAGE}:latest ==="
+    - docker push "${IMAGE}:${IMAGE_TAG}"
+    - docker push "${IMAGE}:latest" || true
+    - docker logout
   only:
     - main
-
+  needs:
+    - docker-build
